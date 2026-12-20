@@ -51,6 +51,46 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Vulkan SDK install failed: $($p.ExitCode)" }
           & "$env:VULKAN_SDK\Bin\glslc.exe" --version
           "$env:VULKAN_SDK\Bin" >> $env:GITHUB_PATH
+      - name: Preflight Vulkan SET_ROWS shaders and select safe compiler flags
+        shell: pwsh
+        run: |
+          $dir = 'AutoSubs-App/src-tauri/vendor/whisper-rs-sys/whisper.cpp/ggml/src/ggml-vulkan/vulkan-shaders'
+          $glslc = "$env:VULKAN_SDK\Bin\glslc.exe"
+          $dis = "$env:VULKAN_SDK\Bin\spirv-dis.exe"
+          $shader = Join-Path $dir 'copy_to_quant.comp'
+          $out = Join-Path $env:RUNNER_TEMP 'set-rows-test.spv'
+          $selected = $null
+          foreach ($mode in @('-O', '-O0')) {
+            $allOk = $true
+            foreach ($t in @('F32','F16','BF16','Q4_0','Q4_1','Q5_0','Q5_1','Q8_0','IQ4_NL')) {
+              foreach ($bits in @(32,64)) {
+                $b = if ($bits -eq 32) { 'uint' } else { 'uvec2' }
+                $opt = if ($t -eq 'BF16') { '-O0' } else { $mode }
+                Remove-Item $out -ErrorAction SilentlyContinue
+                Write-Host "Test $t $bits RTE16 $opt"
+                & $glslc '-fshader-stage=compute' '--target-env=vulkan1.2' $shader '-o' $out $opt '-w' '-DSET_ROWS=1' "-DDATA_A_$t=1" "-DB_TYPE=$b" "-DB_SIZE=$bits" '-DD_TYPE=float' '-DFLOAT_TYPE=float' '-DRTE16=1'
+                if ($LASTEXITCODE -ne 0 -or !(Test-Path $out)) { $allOk = $false; continue }
+                $asm = & $dis $out
+                if ($LASTEXITCODE -ne 0 -or !($asm -match 'OpExecutionMode .* RoundingModeRTE 16')) { Write-Host 'RTE16 execution mode missing'; $allOk = $false }
+              }
+            }
+            if ($allOk) { $selected = $mode; break }
+          }
+          if (!$selected) { throw 'SET_ROWS shader preflight failed with and without optimization; inspect above compiler diagnostics.' }
+          Write-Host "SET_ROWS preflight passed using $selected"
+          $gen = Join-Path $dir 'vulkan-shaders-gen.cpp'
+          $src = Get-Content $gen -Raw
+          $needle = '        cmd.push_back("-O");'
+          if (!($src.Contains($needle))) { throw 'Unexpected upstream shader generator' }
+          $replacement = '        if (name.find("set_rows_") == 0 && name.find("_rte") != std::string::npos) { cmd.push_back("' + $selected + '"); } else { cmd.push_back("-O"); }'
+          $src = $src.Replace($needle, $replacement)
+          $anchor = '    if (dep_file) {'
+          if (!($src.Contains($anchor))) { throw 'Unexpected dependency-file handling' }
+          # The generator rejects any stderr, even a warning. Only suppress warnings on the variants tested above.
+          $idx = $src.IndexOf($anchor)
+          $src = $src.Insert($idx, "    if (name.find(""set_rows_"") == 0 && name.find(""_rte"") != std::string::npos) { cmd.push_back(""-w""); }`n")
+          Set-Content $gen $src -Encoding utf8NoBOM
+          git diff -- $gen
       - name: Install FFmpeg sidecar
         shell: pwsh
         run: |
@@ -91,8 +131,25 @@ jobs:
           rustc -vV
           cargo -V
           Get-Command cl.exe, ninja.exe, cmake.exe
-          npm exec -- tauri build --bundles nsis -- --no-default-features --features windows
+          npm exec -- tauri build --verbose --bundles nsis -- --no-default-features --features windows
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Collect native build diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force native-diagnostics | Out-Null
+          Get-ChildItem "$env:CARGO_TARGET_DIR\release\build" -Directory -Filter 'whisper-rs-sys-*' -ErrorAction SilentlyContinue | ForEach-Object {
+            foreach ($name in @('output','stderr')) {
+              $p = Join-Path $_.FullName $name
+              if (Test-Path $p) { Copy-Item $p "native-diagnostics/$($_.Name)-$name.txt"; Get-Content $p | Select-String 'cannot compile|error:|warning:|set_rows' | Select-Object -Last 100 }
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: native-diagnostics
+          path: native-diagnostics/
+          if-no-files-found: ignore
       - name: Verify and collect NSIS installer
         shell: pwsh
         run: |
@@ -104,6 +161,7 @@ jobs:
           $hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
           "$hash  AutoSubs-main-849bb38-windows-x64-setup.exe" | Set-Content 'release-artifacts/SHA256.txt'
           git rev-parse HEAD | Set-Content 'release-artifacts/SOURCE-COMMIT.txt'
+          git diff | Set-Content 'release-artifacts/BUILD-PATCH.diff'
           Get-Item $out | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
