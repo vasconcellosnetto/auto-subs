@@ -1,0 +1,107 @@
+name: Build AutoSubs Windows x64 (unofficial)
+on:
+  push:
+    branches: [build/windows-main-849bb38]
+    paths: ['.github/workflows/build-windows-main.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: 'C:\t'
+      CARGO_BUILD_JOBS: '3'
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      GGML_NATIVE: 'OFF'
+      VULKAN_SDK: 'C:\VulkanSDK\1.4.370.0'
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 849bb38082fd8958f50cdcbf8a5d0e03b3ad7415
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            AutoSubs-App/package-lock.json
+            Adobe-Extension/package-lock.json
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc -vV
+          cargo -V
+          node -v
+          cmake --version
+          if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw 'LLVM libclang.dll unavailable' }
+      - name: Install Vulkan SDK from LunarG
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+          $url = 'https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe'
+          Invoke-WebRequest $url -OutFile $sdk
+          if ((Get-FileHash $sdk -Algorithm SHA256).Hash -ne '05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102') { throw 'Vulkan SDK checksum mismatch' }
+          $p = Start-Process $sdk -ArgumentList '--root', $env:VULKAN_SDK, '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Vulkan SDK install failed: $($p.ExitCode)" }
+          & "$env:VULKAN_SDK\Bin\glslc.exe" --version
+          "$env:VULKAN_SDK\Bin" >> $env:GITHUB_PATH
+      - name: Install FFmpeg sidecar
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          Invoke-WebRequest 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip
+          Expand-Archive $zip $dir
+          $exe = Get-ChildItem $dir -Recurse -File -Filter ffmpeg.exe | Select-Object -First 1
+          if (!$exe) { throw 'FFmpeg executable missing' }
+          New-Item -ItemType Directory -Force 'AutoSubs-App/src-tauri/binaries' | Out-Null
+          Copy-Item $exe.FullName 'AutoSubs-App/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe'
+          & $exe.FullName -version
+      - name: Install frontend dependencies and run tests
+        shell: pwsh
+        run: |
+          npm ci --prefix Adobe-Extension
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm ci --prefix AutoSubs-App
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm test --prefix AutoSubs-App
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Configure unsigned build only
+        shell: pwsh
+        run: |
+          node --input-type=module -e "import fs from 'node:fs'; const p='AutoSubs-App/src-tauri/tauri.conf.json'; const c=JSON.parse(fs.readFileSync(p)); for(const k of ['certificateThumbprint','timestampUrl','digestAlgorithm','signCommand']) delete c.bundle.windows[k]; c.bundle.createUpdaterArtifacts=false; fs.writeFileSync(p,JSON.stringify(c,null,2));"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Compile Windows Vulkan and DirectML installer
+        shell: pwsh
+        working-directory: AutoSubs-App
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio x64 build tools missing' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:CMAKE_GENERATOR = 'Ninja'
+          Get-Command cl.exe, ninja.exe, cmake.exe
+          npm exec -- tauri build --bundles nsis -- --no-default-features --features windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify and collect NSIS installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "$env:CARGO_TARGET_DIR\release\bundle\nsis" -Filter '*-setup.exe' | Select-Object -First 1
+          if (!$installer) { throw 'NSIS installer not found' }
+          New-Item -ItemType Directory -Force release-artifacts | Out-Null
+          $out = 'release-artifacts/AutoSubs-main-849bb38-windows-x64-setup.exe'
+          Copy-Item $installer.FullName $out
+          $hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+          "$hash  AutoSubs-main-849bb38-windows-x64-setup.exe" | Set-Content 'release-artifacts/SHA256.txt'
+          git rev-parse HEAD | Set-Content 'release-artifacts/SOURCE-COMMIT.txt'
+          Get-Item $out | Select-Object Name,Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoSubs-main-849bb38-windows-x64
+          path: release-artifacts/
+          if-no-files-found: error
+          retention-days: 30
