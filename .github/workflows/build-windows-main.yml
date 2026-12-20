@@ -31,8 +31,10 @@ jobs:
       - name: Verify toolchain
         shell: pwsh
         run: |
-          rustup update stable --no-self-update
-          rustup default stable-x86_64-pc-windows-msvc
+          rustup toolchain install 1.99.1-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default 1.99.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustc -vV
           cargo -V
           node -v
@@ -84,6 +86,10 @@ jobs:
           Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           $env:CMAKE_GENERATOR = 'Ninja'
+          # ort-sys rc.12 copies DLLs to the legacy Cargo output layout.
+          New-Item -ItemType Directory -Force "$env:CARGO_TARGET_DIR\release\examples", "$env:CARGO_TARGET_DIR\release\deps" | Out-Null
+          rustc -vV
+          cargo -V
           Get-Command cl.exe, ninja.exe, cmake.exe
           npm exec -- tauri build --bundles nsis -- --no-default-features --features windows
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
